@@ -1,0 +1,760 @@
+(vl-load-com)
+
+(setq *dm-block-name*               "DOOR")
+(setq *dm-target-layer*             "экспертиза выходы")
+(setq *dm-target-layer-color*       1)        ; красный
+(setq *dm-square-size*              600.0)
+(setq *dm-half-size*                (/ *dm-square-size* 2.0))
+(setq *dm-truecolor-orange*         16744192) ; RGB(255,127,0)
+(setq *dm-cluster-gap*              150.0)    ; допуск объединения элементов одной двери
+(setq *dm-shift-to-opening*         200.0)    ; базовое смещение
+(setq *dm-opening-correction*       600.0)    ; общая коррекция
+
+;; Настройки только для одностворчатых дверей
+(setq *dm-single-local-y-shift*     0.0)    ; доп. сдвиг только для одностворчатых по локальной оси Y двери
+(setq *dm-single-width-threshold*   1100.0)   ; если ширина проёма <= 1100, дверь считаем одностворчатой
+
+;; Настройки только для двустворчатых дверей
+(setq *dm-double-local-y-shift*     700.0)      ; доп. сдвиг только для двустворчатых по локальной оси Y двери
+
+(defun dm:trim (s)
+  (if s
+    (vl-string-trim " \t\n\r" s)
+    ""
+  )
+)
+
+(defun dm:split (s sep / pos out)
+  (setq out '())
+  (while (setq pos (vl-string-search sep s))
+    (setq out (cons (substr s 1 pos) out))
+    (setq s (substr s (+ pos (strlen sep) 1)))
+  )
+  (reverse (cons s out))
+)
+
+(defun dm:member-ci (item lst / hit)
+  (setq hit nil)
+  (foreach x lst
+    (if (= (strcase item) (strcase x))
+      (setq hit T)
+    )
+  )
+  hit
+)
+
+(defun dm:unique-layers (lst / out)
+  (setq out '())
+  (foreach x lst
+    (if (and (/= x "") (not (dm:member-ci x out)))
+      (setq out (append out (list x)))
+    )
+  )
+  out
+)
+
+(defun dm:parse-layers (s / raw out x)
+  (setq raw (dm:split s ","))
+  (setq out '())
+  (foreach x raw
+    (setq x (dm:trim x))
+    (if (/= x "")
+      (setq out (append out (list x)))
+    )
+  )
+  (dm:unique-layers out)
+)
+
+(defun dm:sign (x)
+  (cond
+    ((< x 0.0) -1.0)
+    ((> x 0.0)  1.0)
+    (T 0.0)
+  )
+)
+
+(defun dm:clamp (v a b)
+  (max a (min b v))
+)
+
+(defun dm:get-bbox (e / obj mn mx err)
+  (setq obj (vlax-ename->vla-object e))
+  (setq err (vl-catch-all-apply 'vla-GetBoundingBox (list obj 'mn 'mx)))
+  (if (not (vl-catch-all-error-p err))
+    (list (vlax-safearray->list mn) (vlax-safearray->list mx))
+    nil
+  )
+)
+
+(defun dm:bb-minx (bb) (nth 0 (nth 0 bb)))
+(defun dm:bb-miny (bb) (nth 1 (nth 0 bb)))
+(defun dm:bb-maxx (bb) (nth 0 (nth 1 bb)))
+(defun dm:bb-maxy (bb) (nth 1 (nth 1 bb)))
+
+(defun dm:bb-center (bb)
+  (list
+    (/ (+ (dm:bb-minx bb) (dm:bb-maxx bb)) 2.0)
+    (/ (+ (dm:bb-miny bb) (dm:bb-maxy bb)) 2.0)
+    0.0
+  )
+)
+
+(defun dm:bb-merge (bb1 bb2)
+  (list
+    (list
+      (min (dm:bb-minx bb1) (dm:bb-minx bb2))
+      (min (dm:bb-miny bb1) (dm:bb-miny bb2))
+      0.0
+    )
+    (list
+      (max (dm:bb-maxx bb1) (dm:bb-maxx bb2))
+      (max (dm:bb-maxy bb1) (dm:bb-maxy bb2))
+      0.0
+    )
+  )
+)
+
+(defun dm:bb-overlap-p (bb1 bb2 gap)
+  (and
+    (>= (+ (dm:bb-maxx bb1) gap) (dm:bb-minx bb2))
+    (>= (+ (dm:bb-maxx bb2) gap) (dm:bb-minx bb1))
+    (>= (+ (dm:bb-maxy bb1) gap) (dm:bb-miny bb2))
+    (>= (+ (dm:bb-maxy bb2) gap) (dm:bb-miny bb1))
+  )
+)
+
+(defun dm:is-insert-p (e / ed typ)
+  (setq ed  (entget e))
+  (setq typ (cdr (assoc 0 ed)))
+  (= typ "INSERT")
+)
+
+(defun dm:is-marker-insert-p (e / ed typ name)
+  (setq ed   (entget e))
+  (setq typ  (cdr (assoc 0 ed)))
+  (setq name (cdr (assoc 2 ed)))
+  (and
+    (= typ "INSERT")
+    name
+    (= (strcase name) (strcase *dm-block-name*))
+  )
+)
+
+(defun dm:get-insert-angle (e / ed)
+  (setq ed (entget e))
+  (cond
+    ((cdr (assoc 50 ed)))
+    (T 0.0)
+  )
+)
+
+(defun dm:get-insert-scale-x (e / ed)
+  (setq ed (entget e))
+  (cond
+    ((cdr (assoc 41 ed)))
+    (T 1.0)
+  )
+)
+
+(defun dm:get-insert-scale-y (e / ed)
+  (setq ed (entget e))
+  (cond
+    ((cdr (assoc 42 ed)))
+    (T 1.0)
+  )
+)
+
+(defun dm:get-insert-point (e / ed)
+  (setq ed (entget e))
+  (cdr (assoc 10 ed))
+)
+
+(defun dm:get-insert-name (e / ed)
+  (setq ed (entget e))
+  (cdr (assoc 2 ed))
+)
+
+(defun dm:get-insert-axis-vector (e / ang xs)
+  (setq ang (dm:get-insert-angle e))
+  (setq xs  (dm:get-insert-scale-x e))
+  (if (< xs 0.0)
+    (list (- (cos ang)) (- (sin ang)))
+    (list    (cos ang)      (sin ang))
+  )
+)
+
+(defun dm:transform-point-by-insert (pt inspt ang xs ys / x y ca sa)
+  (setq x  (* xs (car pt)))
+  (setq y  (* ys (cadr pt)))
+  (setq ca (cos ang))
+  (setq sa (sin ang))
+  (list
+    (+ (car inspt) (- (* x ca) (* y sa)))
+    (+ (cadr inspt) (+ (* x sa) (* y ca)))
+    0.0
+  )
+)
+
+(defun dm:block-centers-from-insert (e / bname btr en ed typ bb ec pts inspt ang xs ys)
+  (setq pts   '())
+  (setq bname (dm:get-insert-name e))
+  (setq inspt (dm:get-insert-point e))
+  (setq ang   (dm:get-insert-angle e))
+  (setq xs    (dm:get-insert-scale-x e))
+  (setq ys    (dm:get-insert-scale-y e))
+
+  (if (and bname (setq btr (tblobjname "BLOCK" bname)))
+    (progn
+      (setq en (entnext btr))
+      (while en
+        (setq ed  (entget en))
+        (setq typ (cdr (assoc 0 ed)))
+
+        (if (= typ "ENDBLK")
+          (setq en nil)
+          (progn
+            (if (and
+                  (/= typ "ATTDEF")
+                  (/= typ "SEQEND")
+                  (not (dm:is-marker-insert-p en))
+                )
+              (progn
+                (setq bb (dm:get-bbox en))
+                (if bb
+                  (progn
+                    (setq ec (dm:bb-center bb))
+                    (setq pts
+                      (append
+                        pts
+                        (list (dm:transform-point-by-insert ec inspt ang xs ys))
+                      )
+                    )
+                  )
+                )
+              )
+            )
+            (setq en (entnext en))
+          )
+        )
+      )
+    )
+  )
+  pts
+)
+
+(defun dm:entity-center-points (e / bb pts)
+  (cond
+    ((dm:is-marker-insert-p e)
+      '()
+    )
+    ((dm:is-insert-p e)
+      (setq pts (dm:block-centers-from-insert e))
+      (if pts
+        pts
+        (progn
+          (setq bb (dm:get-bbox e))
+          (if bb
+            (list (dm:bb-center bb))
+            '()
+          )
+        )
+      )
+    )
+    (T
+      (setq bb (dm:get-bbox e))
+      (if bb
+        (list (dm:bb-center bb))
+        '()
+      )
+    )
+  )
+)
+
+(defun dm:collect-items-from-ss (ss / i e bb items)
+  (setq i 0)
+  (setq items '())
+  (repeat (sslength ss)
+    (setq e (ssname ss i))
+    (setq i (1+ i))
+    (if (not (dm:is-marker-insert-p e))
+      (progn
+        (setq bb (dm:get-bbox e))
+        (if bb
+          (setq items (append items (list (cons e bb))))
+        )
+      )
+    )
+  )
+  items
+)
+
+(defun dm:cluster-items (items gap / clusters item keep merged-bb merged-ents cl)
+  (setq clusters '())
+  (foreach item items
+    (setq keep '())
+    (setq merged-bb   (cdr item))
+    (setq merged-ents (list (car item)))
+
+    (foreach cl clusters
+      (if (dm:bb-overlap-p merged-bb (car cl) gap)
+        (progn
+          (setq merged-bb   (dm:bb-merge merged-bb (car cl)))
+          (setq merged-ents (append merged-ents (cadr cl)))
+        )
+        (setq keep (cons cl keep))
+      )
+    )
+
+    (setq clusters (cons (list merged-bb merged-ents) keep))
+  )
+  clusters
+)
+
+(defun dm:layer-filter (layers)
+  (cond
+    ((null layers)
+      nil
+    )
+    ((= (length layers) 1)
+      (list (cons 8 (car layers)))
+    )
+    (T
+      (append
+        (list '(-4 . "<OR"))
+        (mapcar '(lambda (x) (cons 8 x)) layers)
+        (list '(-4 . "OR>"))
+      )
+    )
+  )
+)
+
+(defun dm:get-door-selection (layers / filter)
+  (setq filter
+    (append
+      (list '(0 . "LINE,ARC,LWPOLYLINE,POLYLINE,CIRCLE,ELLIPSE,SPLINE,INSERT"))
+      (dm:layer-filter layers)
+    )
+  )
+  (ssget "_X" filter)
+)
+
+(defun dm:ensure-target-layer ()
+  (if (null (tblsearch "LAYER" *dm-target-layer*))
+    (entmake
+      (list
+        '(0 . "LAYER")
+        '(100 . "AcDbSymbolTableRecord")
+        '(100 . "AcDbLayerTableRecord")
+        (cons 2 *dm-target-layer*)
+        '(70 . 0)
+        (cons 62 *dm-target-layer-color*)
+        '(6 . "Continuous")
+      )
+    )
+  )
+  (if (tblsearch "LAYER" *dm-target-layer*)
+    T
+    nil
+  )
+)
+
+(defun dm:ensure-door-block ()
+  (if (null (tblsearch "BLOCK" *dm-block-name*))
+    (progn
+      (entmake
+        (list
+          '(0 . "BLOCK")
+          '(100 . "AcDbEntity")
+          '(8 . "0")
+          '(100 . "AcDbBlockBegin")
+          (cons 2 *dm-block-name*)
+          '(70 . 0)
+          '(10 0.0 0.0 0.0)
+        )
+      )
+
+      ;; SOLID 600x600
+      (entmake
+        (list
+          '(0 . "SOLID")
+          '(100 . "AcDbEntity")
+          '(8 . "0")
+          (cons 420 *dm-truecolor-orange*)
+          '(100 . "AcDbTrace")
+          (list 10 (- *dm-half-size*) (- *dm-half-size*) 0.0)
+          (list 11   *dm-half-size*   (- *dm-half-size*) 0.0)
+          (list 12 (- *dm-half-size*)   *dm-half-size*   0.0)
+          (list 13   *dm-half-size*     *dm-half-size*   0.0)
+        )
+      )
+
+      ;; Контур квадрата
+      (entmake
+        (list
+          '(0 . "LWPOLYLINE")
+          '(100 . "AcDbEntity")
+          '(8 . "0")
+          (cons 420 *dm-truecolor-orange*)
+          '(100 . "AcDbPolyline")
+          '(90 . 4)
+          '(70 . 1)
+          (list 10 (- *dm-half-size*) (- *dm-half-size*))
+          (list 10   *dm-half-size*   (- *dm-half-size*))
+          (list 10   *dm-half-size*     *dm-half-size*)
+          (list 10 (- *dm-half-size*)   *dm-half-size*)
+        )
+      )
+
+      (entmake
+        (list
+          '(0 . "ENDBLK")
+          '(100 . "AcDbEntity")
+          '(8 . "0")
+          '(100 . "AcDbBlockEnd")
+        )
+      )
+    )
+  )
+
+  (if (tblsearch "BLOCK" *dm-block-name*)
+    T
+    nil
+  )
+)
+
+(defun dm:insert-marker (pt)
+  (entmakex
+    (list
+      '(0 . "INSERT")
+      (cons 2 *dm-block-name*)
+      (cons 8 *dm-target-layer*)
+      (cons 10 pt)
+      '(41 . 1.0)
+      '(42 . 1.0)
+      '(43 . 1.0)
+      '(50 . 0.0)
+    )
+  )
+)
+
+(defun dm:avg-list (vals / s n)
+  (if vals
+    (progn
+      (setq s 0.0)
+      (setq n 0)
+      (foreach v vals
+        (setq s (+ s v))
+        (setq n (1+ n))
+      )
+      (/ s (float n))
+    )
+    nil
+  )
+)
+
+(defun dm:median (vals / sorted n k)
+  (if vals
+    (progn
+      (setq sorted (vl-sort vals '<))
+      (setq n (length sorted))
+      (setq k (fix (/ n 2.0)))
+      (if (= n (* 2 k))
+        (/ (+ (nth (1- k) sorted) (nth k sorted)) 2.0)
+        (nth k sorted)
+      )
+    )
+    nil
+  )
+)
+
+(defun dm:collect-center-values (ents axis / vals pts p)
+  (setq vals '())
+  (foreach e ents
+    (setq pts (dm:entity-center-points e))
+    (foreach p pts
+      (if (= axis "X")
+        (setq vals (cons (car p) vals))
+        (setq vals (cons (cadr p) vals))
+      )
+    )
+  )
+  vals
+)
+
+(defun dm:collect-center-points (ents / pts ep p)
+  (setq pts '())
+  (foreach e ents
+    (setq ep (dm:entity-center-points e))
+    (foreach p ep
+      (setq pts (cons (list (car p) (cadr p)) pts))
+    )
+  )
+  pts
+)
+
+(defun dm:cluster-axis-vector (bb ents / pts n mx my p dx dy sxx syy sxy angle w h)
+  (if (and (= (length ents) 1) (dm:is-insert-p (car ents)))
+    (dm:get-insert-axis-vector (car ents))
+    (progn
+      (setq pts (dm:collect-center-points ents))
+
+      (if (and pts (> (length pts) 1))
+        (progn
+          (setq n  0)
+          (setq mx 0.0)
+          (setq my 0.0)
+
+          (foreach p pts
+            (setq mx (+ mx (car p)))
+            (setq my (+ my (cadr p)))
+            (setq n (1+ n))
+          )
+
+          (setq mx (/ mx (float n)))
+          (setq my (/ my (float n)))
+
+          (setq sxx 0.0)
+          (setq syy 0.0)
+          (setq sxy 0.0)
+
+          (foreach p pts
+            (setq dx (- (car p) mx))
+            (setq dy (- (cadr p) my))
+            (setq sxx (+ sxx (* dx dx)))
+            (setq syy (+ syy (* dy dy)))
+            (setq sxy (+ sxy (* dx dy)))
+          )
+
+          (if (> (+ (abs sxx) (abs syy) (abs sxy)) 0.000001)
+            (progn
+              (setq angle (* 0.5 (atan (* 2.0 sxy) (- sxx syy))))
+              (list (cos angle) (sin angle))
+            )
+            (progn
+              (setq w (- (dm:bb-maxx bb) (dm:bb-minx bb)))
+              (setq h (- (dm:bb-maxy bb) (dm:bb-miny bb)))
+              (if (>= w h)
+                (list 1.0 0.0)
+                (list 0.0 1.0)
+              )
+            )
+          )
+        )
+        (progn
+          (setq w (- (dm:bb-maxx bb) (dm:bb-minx bb)))
+          (setq h (- (dm:bb-maxy bb) (dm:bb-miny bb)))
+          (if (>= w h)
+            (list 1.0 0.0)
+            (list 0.0 1.0)
+          )
+        )
+      )
+    )
+  )
+)
+
+(defun dm:limit-shift (s halfminor / lim)
+  (setq lim (max 0.0 (- halfminor 50.0)))
+  (cond
+    ((> s lim) lim)
+    ((< s (- lim)) (- lim))
+    (T s)
+  )
+)
+
+(defun dm:opening-width (w h)
+  (if (>= w h) w h)
+)
+
+(defun dm:is-single-door-p (opening-width)
+  (<= opening-width *dm-single-width-threshold*)
+)
+
+(defun dm:cluster-point (cluster / bb ents cx cy w h xvals yvals xmed ymed xavg yavg halfminor dir shift basecenter finalx finaly opening-width is-single local-y-shift axis nvec approx dotv)
+  (setq bb   (car cluster))
+  (setq ents (cadr cluster))
+
+  (setq cx (/ (+ (dm:bb-minx bb) (dm:bb-maxx bb)) 2.0))
+  (setq cy (/ (+ (dm:bb-miny bb) (dm:bb-maxy bb)) 2.0))
+
+  (setq w (- (dm:bb-maxx bb) (dm:bb-minx bb)))
+  (setq h (- (dm:bb-maxy bb) (dm:bb-miny bb)))
+
+  (setq xvals (dm:collect-center-values ents "X"))
+  (setq yvals (dm:collect-center-values ents "Y"))
+
+  (setq xmed (dm:median xvals))
+  (setq ymed (dm:median yvals))
+  (setq xavg (dm:avg-list xvals))
+  (setq yavg (dm:avg-list yvals))
+
+  (if xmed (setq cx xmed))
+  (if ymed (setq cy ymed))
+
+  ;; определяем тип двери по ширине проёма:
+  ;; <= 1100 мм — одностворчатая, > 1100 мм — двустворчатая
+  (setq opening-width (dm:opening-width w h))
+  (setq is-single (dm:is-single-door-p opening-width))
+
+  (if is-single
+    (setq local-y-shift *dm-single-local-y-shift*)
+    (setq local-y-shift *dm-double-local-y-shift*)
+  )
+
+  (if (>= w h)
+    (progn
+      ;; дверь в основном горизонтальная -> базовое смещение по Y
+      (setq basecenter (/ (+ (dm:bb-miny bb) (dm:bb-maxy bb)) 2.0))
+
+      (setq dir (dm:sign (- (if ymed ymed cy) basecenter)))
+      (if (= dir 0.0)
+        (setq dir (dm:sign (- (if yavg yavg cy) basecenter)))
+      )
+      (if (= dir 0.0) (setq dir 1.0))
+
+      (setq halfminor (/ h 2.0))
+      (setq shift (min *dm-shift-to-opening* (max 0.0 (- halfminor 50.0))))
+      (setq shift (dm:limit-shift (- shift *dm-opening-correction*) halfminor))
+
+      (setq finalx cx)
+      (setq finaly (+ basecenter (* dir shift)))
+
+      ;; Дополнительное смещение для одностворчатых и двустворчатых:
+      ;; по локальной оси Y двери на свой параметр
+      (if (/= local-y-shift 0.0)
+        (progn
+          (setq axis (dm:cluster-axis-vector bb ents))      ; локальная ось X двери
+          (setq nvec (list (- (cadr axis)) (car axis)))     ; локальная ось Y двери
+          (setq approx (list 0.0 dir))                      ; ориентир старого направления
+          (setq dotv (+ (* (car nvec) (car approx)) (* (cadr nvec) (cadr approx))))
+          (if (< dotv 0.0)
+            (setq nvec (list (- (car nvec)) (- (cadr nvec))))
+          )
+          (setq finalx (+ finalx (* (car nvec) local-y-shift)))
+          (setq finaly (+ finaly (* (cadr nvec) local-y-shift)))
+        )
+      )
+
+      (list finalx finaly 0.0)
+    )
+    (progn
+      ;; дверь в основном вертикальная -> базовое смещение по X
+      (setq basecenter (/ (+ (dm:bb-minx bb) (dm:bb-maxx bb)) 2.0))
+
+      (setq dir (dm:sign (- (if xmed xmed cx) basecenter)))
+      (if (= dir 0.0)
+        (setq dir (dm:sign (- (if xavg xavg cx) basecenter)))
+      )
+      (if (= dir 0.0) (setq dir 1.0))
+
+      (setq halfminor (/ w 2.0))
+      (setq shift (min *dm-shift-to-opening* (max 0.0 (- halfminor 50.0))))
+      (setq shift (dm:limit-shift (- shift *dm-opening-correction*) halfminor))
+
+      (setq finalx (+ basecenter (* dir shift)))
+      (setq finaly cy)
+
+      ;; Дополнительное смещение для одностворчатых и двустворчатых:
+      ;; по локальной оси Y двери на свой параметр
+      (if (/= local-y-shift 0.0)
+        (progn
+          (setq axis (dm:cluster-axis-vector bb ents))      ; локальная ось X двери
+          (setq nvec (list (- (cadr axis)) (car axis)))     ; локальная ось Y двери
+          (setq approx (list dir 0.0))                      ; ориентир старого направления
+          (setq dotv (+ (* (car nvec) (car approx)) (* (cadr nvec) (cadr approx))))
+          (if (< dotv 0.0)
+            (setq nvec (list (- (car nvec)) (- (cadr nvec))))
+          )
+          (setq finalx (+ finalx (* (car nvec) local-y-shift)))
+          (setq finaly (+ finaly (* (cadr nvec) local-y-shift)))
+        )
+      )
+
+      (list finalx finaly 0.0)
+    )
+  )
+)
+
+(defun c:DOOR_MARKERS (/ *error* oldcmdecho input layers ss items clusters ok-count fail-count pt ins)
+  (vl-load-com)
+  (setq oldcmdecho (getvar "CMDECHO"))
+
+  (defun *error* (msg)
+    (setvar "CMDECHO" oldcmdecho)
+    (if (and msg (/= msg "Function cancelled") (/= msg "quit / exit abort"))
+      (princ (strcat "\nОшибка: " msg))
+    )
+    (princ)
+  )
+
+  (setvar "CMDECHO" 0)
+
+  (princ "\n--- Расстановка квадратиков DOOR на двери ---")
+  (setq input (getstring T "\nВведите названия слоёв дверей через запятую: "))
+  (setq layers (dm:parse-layers input))
+
+  (cond
+    ((null layers)
+      (princ "\nНе введены слои. Команда остановлена.")
+    )
+
+    (T
+      (setq ss (dm:get-door-selection layers))
+
+      (if (null ss)
+        (princ "\nНа указанных слоях объекты дверей не найдены.")
+        (progn
+          (setq items (dm:collect-items-from-ss ss))
+
+          (if (null items)
+            (princ "\nНе удалось получить геометрию дверей.")
+            (progn
+              (setq clusters (dm:cluster-items items *dm-cluster-gap*))
+
+              (if (not (dm:ensure-target-layer))
+                (princ "\nНе удалось создать слой 'экспертиза выходы'.")
+                (if (not (dm:ensure-door-block))
+                  (princ "\nНе удалось создать блок DOOR.")
+                  (progn
+                    (setq ok-count   0)
+                    (setq fail-count 0)
+
+                    (foreach cl clusters
+                      (setq pt  (dm:cluster-point cl))
+                      (setq ins (if pt (dm:insert-marker pt) nil))
+                      (if ins
+                        (setq ok-count (1+ ok-count))
+                        (setq fail-count (1+ fail-count))
+                      )
+                    )
+
+                    (princ
+                      (strcat
+                        "\nОбработано слоёв: " (itoa (length layers))
+                        "\nНайдено объектов дверей: " (itoa (sslength ss))
+                        "\nСформировано дверных кластеров: " (itoa (length clusters))
+                        "\nРеально вставлено DOOR: " (itoa ok-count)
+                        "\nНе удалось вставить: " (itoa fail-count)
+                        "\nСлой вставки: " *dm-target-layer*
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  (setvar "CMDECHO" oldcmdecho)
+  (princ)
+)
+
+(defun c:START_DOOR_MARKERS ()
+  (c:DOOR_MARKERS)
+)
+
+(princ "\nКоманда загружена. Запустите DOOR_MARKERS или START_DOOR_MARKERS")
+(princ)
